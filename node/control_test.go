@@ -41,14 +41,33 @@ func TestApplyControlMessageIgnoresDuplicateAndOlderRevision(t *testing.T) {
 
 	message.AuthRevision = 2
 	message.DesiredState = "authorized"
-	if err := controller.applyControlMessage(context.Background(), message); err != nil {
+	outcome, err := controller.applyControlMessageWithOutcome(
+		context.Background(),
+		message,
+	)
+	if err != nil {
 		t.Fatalf("apply older authorization: %v", err)
+	}
+	if outcome != controlSuperseded {
+		t.Fatalf("older authorization outcome = %q, want superseded", outcome)
 	}
 	if got := controller.controlRevisions[42]; got != 3 {
 		t.Fatalf("revision = %d after stale event, want 3", got)
 	}
 	if got := controller.controlStates[42]; got != "revoked" {
 		t.Fatalf("state = %q after stale event, want revoked", got)
+	}
+	message.AuthRevision = 3
+	message.DesiredState = "revoked"
+	outcome, err = controller.applyControlMessageWithOutcome(
+		context.Background(),
+		message,
+	)
+	if err != nil {
+		t.Fatalf("apply duplicate revocation: %v", err)
+	}
+	if outcome != controlAlreadyApplied {
+		t.Fatalf("duplicate revocation outcome = %q, want already_applied", outcome)
 	}
 }
 
@@ -252,6 +271,85 @@ func TestControlAgentRequestsOnlyTrackedSubscriptionSnapshot(t *testing.T) {
 		if _, ok := got[id]; !ok {
 			t.Fatalf("snapshot request missing subscription %d: %v", id, request.SubscriptionIDs)
 		}
+	}
+}
+
+func TestControlAgentAcknowledgesAppliedEvent(t *testing.T) {
+	controller := &Controller{
+		started:   true,
+		statePath: t.TempDir(),
+		info: &panel.NodeInfo{
+			Id:       1,
+			Type:     "vless",
+			Protocol: &panel.Protocol{Enable: true},
+		},
+		controlRevisions: make(map[int64]int64),
+		controlStates: map[int64]string{
+			42: "authorized",
+		},
+	}
+	agent := newControlAgent(nil, []*Controller{controller})
+	connection := &fakeControlConnection{
+		messages: []panel.ControlMessage{{
+			Type:            "authorization_changed",
+			EventID:         "3defb66e-e9c8-4a2e-9ab7-f0bcbf845cd2",
+			UserSubscribeID: 42,
+			AuthRevision:    1,
+			DesiredState:    "revoked",
+		}},
+	}
+
+	if err := agent.readLoop(context.Background(), connection); err != io.EOF {
+		t.Fatalf("read loop error = %v, want EOF", err)
+	}
+	if len(connection.writes) != 1 {
+		t.Fatalf("control writes = %d, want 1", len(connection.writes))
+	}
+	ack, ok := connection.writes[0].(panel.ControlAcknowledgement)
+	if !ok {
+		t.Fatalf("control write type = %T, want acknowledgement", connection.writes[0])
+	}
+	if ack.Status != "applied" || ack.EventID == "" ||
+		ack.UserSubscribeID != 42 || ack.AuthRevision != 1 {
+		t.Fatalf("unexpected acknowledgement: %+v", ack)
+	}
+}
+
+func TestControlAgentAcknowledgesSupersededEvent(t *testing.T) {
+	controller := &Controller{
+		started:   true,
+		statePath: t.TempDir(),
+		info: &panel.NodeInfo{
+			Id:       1,
+			Type:     "vless",
+			Protocol: &panel.Protocol{Enable: true},
+		},
+		controlRevisions: map[int64]int64{42: 3},
+		controlStates:    map[int64]string{42: "revoked"},
+	}
+	agent := newControlAgent(nil, []*Controller{controller})
+	connection := &fakeControlConnection{
+		messages: []panel.ControlMessage{{
+			Type:            "authorization_changed",
+			EventID:         "3defb66e-e9c8-4a2e-9ab7-f0bcbf845cd2",
+			UserSubscribeID: 42,
+			AuthRevision:    2,
+			DesiredState:    "authorized",
+		}},
+	}
+
+	if err := agent.readLoop(context.Background(), connection); err != io.EOF {
+		t.Fatalf("read loop error = %v, want EOF", err)
+	}
+	if len(connection.writes) != 1 {
+		t.Fatalf("control writes = %d, want 1", len(connection.writes))
+	}
+	ack, ok := connection.writes[0].(panel.ControlAcknowledgement)
+	if !ok {
+		t.Fatalf("control write type = %T, want acknowledgement", connection.writes[0])
+	}
+	if ack.Status != "superseded" {
+		t.Fatalf("acknowledgement status = %q, want superseded", ack.Status)
 	}
 }
 

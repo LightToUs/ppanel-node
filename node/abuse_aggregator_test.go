@@ -1,6 +1,7 @@
 package node
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -117,6 +118,183 @@ func TestAbuseAggregatorLimitsBatchAndTarget(t *testing.T) {
 		if len(aggregate.SampleTarget) > abuseTargetLengthLimit {
 			t.Fatalf("sample target length = %d, want <= %d", len(aggregate.SampleTarget), abuseTargetLengthLimit)
 		}
+	}
+}
+
+func TestAbuseAggregatorTracksBoundedTargetDimensions(t *testing.T) {
+	aggregator := newAbuseAggregator("node-tag", "vless", []panel.UserInfo{{
+		Id: 1, Uuid: "known",
+	}})
+	defer aggregator.Close()
+
+	now := time.Now().UTC()
+	for _, target := range []string{
+		"tcp:10.0.0.1:22",
+		"tcp:10.0.0.2:80",
+		"tcp:10.0.1.1:443",
+		"tcp:10.0.1.1:443",
+	} {
+		aggregator.Observe(dispatcher.AbuseEvent{
+			Category:   "private-network",
+			InboundTag: "node-tag",
+			UserTag:    "node-tag|known",
+			Target:     target,
+			OccurredAt: now,
+		})
+	}
+	aggregates := takeAbuseCountEventually(t, aggregator, 4)
+	if len(aggregates) != 1 {
+		t.Fatalf("aggregate count = %d, want 1", len(aggregates))
+	}
+	got := aggregates[0]
+	if got.UniqueTargetCount != 3 ||
+		got.UniqueTargetPrefixCount != 2 ||
+		got.UniqueTargetPortCount != 3 ||
+		got.ActiveWindowCount != 1 {
+		t.Fatalf("unexpected dimensions: %+v", got)
+	}
+}
+
+func TestAbuseAggregatorTracksConsecutiveWindowsAcrossReports(t *testing.T) {
+	aggregator := newAbuseAggregator("node-tag", "vless", []panel.UserInfo{{
+		Id: 1, Uuid: "known",
+	}})
+	defer aggregator.Close()
+
+	first := time.Date(2026, 11, 30, 12, 59, 0, 0, time.UTC)
+	observe := func(at time.Time, target string) {
+		aggregator.Observe(dispatcher.AbuseEvent{
+			Category:   "smtp",
+			InboundTag: "node-tag",
+			UserTag:    "node-tag|known",
+			Target:     target,
+			OccurredAt: at,
+		})
+	}
+	observe(first, "tcp:mail-a.example.com:25")
+	firstBatch := takeAbuseCountEventually(t, aggregator, 1)
+	if len(firstBatch) != 1 || firstBatch[0].ActiveWindowCount != 1 {
+		t.Fatalf("unexpected first window: %+v", firstBatch)
+	}
+	observe(first.Add(time.Minute), "tcp:mail-b.example.com:25")
+	secondBatch := takeAbuseCountEventually(t, aggregator, 1)
+	if len(secondBatch) != 1 ||
+		secondBatch[0].ActiveWindowCount != 2 ||
+		secondBatch[0].WindowEventCount != 2 ||
+		secondBatch[0].UniqueTargetCount != 2 {
+		t.Fatalf("unexpected second window: %+v", secondBatch)
+	}
+}
+
+func TestAbuseAggregatorCapsConsecutiveWindows(t *testing.T) {
+	key := abuseAggregateKey{uid: 1, category: "smtp", bucketUnix: 1}
+	aggregates := make(map[abuseAggregateKey]abuseAggregateValue)
+	history := make(map[abuseHistoryKey]abuseWindowHistory)
+	for index := 0; index < abuseActiveWindowLimit+10; index++ {
+		event := normalizedAbuseEvent{
+			key:        key,
+			occurredAt: int64(index+1) * int64(time.Minute/time.Millisecond),
+			windowUnix: int64(index+1) * 60,
+		}
+		if !applyAbuseEvent(aggregates, history, event) {
+			t.Fatal("continuous event was unexpectedly dropped")
+		}
+	}
+	if got := aggregates[key].activeWindowCount; got != abuseActiveWindowLimit {
+		t.Fatalf(
+			"active window count = %d, want capped at %d",
+			got,
+			abuseActiveWindowLimit,
+		)
+	}
+}
+
+func TestAbuseAggregatorDoesNotRewindOnOutOfOrderWindow(t *testing.T) {
+	key := abuseAggregateKey{uid: 1, category: "smtp", bucketUnix: 1}
+	aggregates := make(map[abuseAggregateKey]abuseAggregateValue)
+	history := make(map[abuseHistoryKey]abuseWindowHistory)
+	apply := func(minute int64, target uint64) {
+		if !applyAbuseEvent(aggregates, history, normalizedAbuseEvent{
+			key:        key,
+			occurredAt: minute * int64(time.Minute/time.Millisecond),
+			windowUnix: minute * 60,
+			targetHash: target,
+			hasTarget:  true,
+		}) {
+			t.Fatal("event was unexpectedly dropped")
+		}
+	}
+
+	apply(101, 1)
+	apply(100, 2)
+	apply(98, 3)
+
+	window := history[abuseHistoryKey{uid: 1, category: "smtp"}]
+	if window.lastWindowUnix != 101*60 || window.consecutive != 2 {
+		t.Fatalf("out-of-order event rewound window: %+v", window)
+	}
+	if window.eventCount != 2 || len(window.targets) != 2 {
+		t.Fatalf("event outside current streak polluted dimensions: %+v", window)
+	}
+}
+
+func TestAbuseAggregatorTakeReturnsUnderContinuousLoad(t *testing.T) {
+	aggregator := newAbuseAggregator("node-tag", "vless", []panel.UserInfo{{
+		Id: 1, Uuid: "known",
+	}})
+	defer aggregator.Close()
+
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	for worker := 0; worker < 16; worker++ {
+		go func(worker int) {
+			defer func() { done <- struct{}{} }()
+			for index := 0; ; index++ {
+				select {
+				case <-stop:
+					return
+				default:
+					aggregator.Observe(dispatcher.AbuseEvent{
+						Category:   "smtp",
+						InboundTag: "node-tag",
+						UserTag:    "node-tag|known",
+						Target:     fmt.Sprintf("tcp:mail-%d.example.com:25", worker),
+						OccurredAt: time.Now(),
+					})
+				}
+			}
+		}(worker)
+	}
+
+	result := make(chan []panel.AbuseAggregate, 1)
+	go func() {
+		result <- aggregator.Take(abuseReportBatchLimit)
+	}()
+	select {
+	case <-result:
+	case <-time.After(2 * time.Second):
+		close(stop)
+		for range 16 {
+			<-done
+		}
+		t.Fatal("Take blocked while events were continuously produced")
+	}
+	close(stop)
+	for range 16 {
+		<-done
+	}
+}
+
+func TestNormalizeAbuseTargetIPv6(t *testing.T) {
+	_, _, port, targetOK, prefixOK, portOK := normalizeAbuseTarget("tcp:[fd00::1]:443")
+	if !targetOK || !prefixOK || !portOK || port != 443 {
+		t.Fatalf(
+			"normalize target = target:%v prefix:%v port:%v/%d",
+			targetOK,
+			prefixOK,
+			portOK,
+			port,
+		)
 	}
 }
 

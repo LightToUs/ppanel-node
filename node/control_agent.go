@@ -222,11 +222,17 @@ func (a *controlAgent) readLoop(ctx context.Context, conn controlConnection) err
 		}
 		applyCtx, cancel := context.WithTimeout(ctx, controlApplyTimeout)
 		var applyErr error
+		outcome := controlNotApplicable
 		for _, controller := range a.controllers {
 			if controller == nil || !controller.info.Protocol.Enable {
 				continue
 			}
-			if err := controller.applyControlMessage(applyCtx, message); err != nil {
+			currentOutcome, err := controller.applyControlMessageWithOutcome(
+				applyCtx,
+				message,
+			)
+			outcome = mergeControlApplyOutcome(outcome, currentOutcome)
+			if err != nil {
 				log.WithFields(log.Fields{
 					"tag":             controller.tag,
 					"event_id":        message.EventID,
@@ -238,9 +244,68 @@ func (a *controlAgent) readLoop(ctx context.Context, conn controlConnection) err
 		}
 		cancel()
 		if applyErr != nil {
+			if message.EventID != "" {
+				_ = writeControlAcknowledgement(
+					conn,
+					message,
+					"failed",
+					applyErr.Error(),
+				)
+			}
 			return applyErr
 		}
+		if message.EventID != "" {
+			status := string(outcome)
+			if outcome == controlNotApplicable {
+				status = string(controlAlreadyApplied)
+			}
+			if err := writeControlAcknowledgement(
+				conn,
+				message,
+				status,
+				"",
+			); err != nil {
+				return err
+			}
+		}
 	}
+}
+
+func mergeControlApplyOutcome(
+	current, next controlApplyOutcome,
+) controlApplyOutcome {
+	rank := func(value controlApplyOutcome) int {
+		switch value {
+		case controlApplied:
+			return 4
+		case controlAlreadyApplied:
+			return 3
+		case controlSuperseded:
+			return 2
+		default:
+			return 1
+		}
+	}
+	if rank(next) > rank(current) {
+		return next
+	}
+	return current
+}
+
+func writeControlAcknowledgement(
+	conn controlConnection,
+	message panel.ControlMessage,
+	status, errorText string,
+) error {
+	return conn.WriteJSON(panel.ControlAcknowledgement{
+		Type:            "control_ack",
+		EventID:         message.EventID,
+		UserSubscribeID: message.UserSubscribeID,
+		AuthRevision:    message.AuthRevision,
+		Status:          status,
+		Error:           errorText,
+		AppliedAt:       time.Now().UnixMilli(),
+	})
 }
 
 func (a *controlAgent) trackedSubscriptions() []int64 {

@@ -61,15 +61,20 @@ type AccessEventBody struct {
 }
 
 type AbuseAggregate struct {
-	EventID      string `json:"event_id"`
-	UID          int    `json:"uid"`
-	Category     string `json:"category"`
-	Protocol     string `json:"protocol"`
-	Count        uint64 `json:"count"`
-	BucketStart  int64  `json:"bucket_start"`
-	FirstSeenAt  int64  `json:"first_seen_at"`
-	LastSeenAt   int64  `json:"last_seen_at"`
-	SampleTarget string `json:"sample_target,omitempty"`
+	EventID                 string `json:"event_id"`
+	UID                     int    `json:"uid"`
+	Category                string `json:"category"`
+	Protocol                string `json:"protocol"`
+	Count                   uint64 `json:"count"`
+	WindowEventCount        uint64 `json:"window_event_count,omitempty"`
+	UniqueTargetCount       uint64 `json:"unique_target_count,omitempty"`
+	UniqueTargetPrefixCount uint64 `json:"unique_target_prefix_count,omitempty"`
+	UniqueTargetPortCount   uint64 `json:"unique_target_port_count,omitempty"`
+	ActiveWindowCount       uint64 `json:"active_window_count,omitempty"`
+	BucketStart             int64  `json:"bucket_start"`
+	FirstSeenAt             int64  `json:"first_seen_at"`
+	LastSeenAt              int64  `json:"last_seen_at"`
+	SampleTarget            string `json:"sample_target,omitempty"`
 }
 
 type AbuseAggregateBody struct {

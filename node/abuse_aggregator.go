@@ -1,6 +1,9 @@
 package node
 
 import (
+	"hash/fnv"
+	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,6 +21,11 @@ const (
 	abuseReportBatchLimit   = 200
 	abuseTargetLengthLimit  = 255
 	abuseAggregateCountMax  = 1_000_000_000
+	abuseUniqueTargetLimit  = 64
+	abuseUniquePrefixLimit  = 32
+	abuseUniquePortLimit    = 64
+	abuseActiveWindowLimit  = 360
+	abuseWindowHistoryLimit = abuseAggregateKeyLimit * 2
 )
 
 type abuseAggregateKey struct {
@@ -26,17 +34,44 @@ type abuseAggregateKey struct {
 	bucketUnix int64
 }
 
+type abuseHistoryKey struct {
+	uid      int
+	category string
+}
+
 type abuseAggregateValue struct {
-	count        uint64
-	firstSeenAt  int64
-	lastSeenAt   int64
-	sampleTarget string
+	count             uint64
+	firstSeenAt       int64
+	lastSeenAt        int64
+	sampleTarget      string
+	targets           map[uint64]struct{}
+	prefixes          map[uint64]struct{}
+	ports             map[uint16]struct{}
+	activeWindowCount uint64
+	windowEventCount  uint64
 }
 
 type normalizedAbuseEvent struct {
 	key          abuseAggregateKey
 	occurredAt   int64
 	sampleTarget string
+	targetHash   uint64
+	prefixHash   uint64
+	targetPort   uint16
+	hasTarget    bool
+	hasPrefix    bool
+	hasPort      bool
+	windowUnix   int64
+}
+
+type abuseWindowHistory struct {
+	lastWindowUnix int64
+	consecutive    uint64
+	lastSeenAt     int64
+	targets        map[uint64]struct{}
+	prefixes       map[uint64]struct{}
+	ports          map[uint16]struct{}
+	eventCount     uint64
 }
 
 type abuseTakeRequest struct {
@@ -115,7 +150,11 @@ func (a *abuseAggregator) Observe(event dispatcher.AbuseEvent) {
 		},
 		occurredAt:   occurredAt.UnixMilli(),
 		sampleTarget: truncateUTF8(strings.TrimSpace(event.Target), abuseTargetLengthLimit),
+		windowUnix:   occurredAt.UTC().Truncate(time.Minute).Unix(),
 	}
+	normalized.targetHash, normalized.prefixHash, normalized.targetPort,
+		normalized.hasTarget, normalized.hasPrefix, normalized.hasPort =
+		normalizeAbuseTarget(event.Target)
 	select {
 	case a.events <- normalized:
 	default:
@@ -165,44 +204,57 @@ func (a *abuseAggregator) Close() {
 func (a *abuseAggregator) run() {
 	defer close(a.done)
 	aggregates := make(map[abuseAggregateKey]abuseAggregateValue)
+	history := make(map[abuseHistoryKey]abuseWindowHistory)
 	for {
 		select {
 		case event := <-a.events:
-			value, exists := aggregates[event.key]
-			if !exists && len(aggregates) >= abuseAggregateKeyLimit {
+			if !applyAbuseEvent(aggregates, history, event) {
 				a.dropped.Add(1)
-				continue
 			}
-			if value.count < abuseAggregateCountMax {
-				value.count++
-			}
-			if value.firstSeenAt == 0 || event.occurredAt < value.firstSeenAt {
-				value.firstSeenAt = event.occurredAt
-			}
-			if event.occurredAt > value.lastSeenAt {
-				value.lastSeenAt = event.occurredAt
-			}
-			if value.sampleTarget == "" {
-				value.sampleTarget = event.sampleTarget
-			}
-			aggregates[event.key] = value
 		case request := <-a.take:
+			queued := len(a.events)
+			for index := 0; index < queued; index++ {
+				select {
+				case event := <-a.events:
+					if !applyAbuseEvent(aggregates, history, event) {
+						a.dropped.Add(1)
+					}
+				case <-a.stop:
+					return
+				default:
+					goto drained
+				}
+			}
+		drained:
 			result := make([]panel.AbuseAggregate, 0, min(request.limit, len(aggregates)))
 			for key, value := range aggregates {
 				result = append(result, panel.AbuseAggregate{
-					EventID:      uuid.NewString(),
-					UID:          key.uid,
-					Category:     key.category,
-					Protocol:     a.protocol,
-					Count:        value.count,
-					BucketStart:  key.bucketUnix * 1000,
-					FirstSeenAt:  value.firstSeenAt,
-					LastSeenAt:   value.lastSeenAt,
-					SampleTarget: value.sampleTarget,
+					EventID:                 uuid.NewString(),
+					UID:                     key.uid,
+					Category:                key.category,
+					Protocol:                a.protocol,
+					Count:                   value.count,
+					WindowEventCount:        value.windowEventCount,
+					UniqueTargetCount:       uint64(len(value.targets)),
+					UniqueTargetPrefixCount: uint64(len(value.prefixes)),
+					UniqueTargetPortCount:   uint64(len(value.ports)),
+					ActiveWindowCount:       value.activeWindowCount,
+					BucketStart:             key.bucketUnix * 1000,
+					FirstSeenAt:             value.firstSeenAt,
+					LastSeenAt:              value.lastSeenAt,
+					SampleTarget:            value.sampleTarget,
 				})
 				delete(aggregates, key)
 				if len(result) >= request.limit {
 					break
+				}
+			}
+			if len(history) > abuseWindowHistoryLimit {
+				cutoff := time.Now().Add(-2 * time.Hour).UnixMilli()
+				for key, value := range history {
+					if value.lastSeenAt < cutoff {
+						delete(history, key)
+					}
 				}
 			}
 			request.response <- result
@@ -210,6 +262,187 @@ func (a *abuseAggregator) run() {
 			return
 		}
 	}
+}
+
+func applyAbuseEvent(
+	aggregates map[abuseAggregateKey]abuseAggregateValue,
+	history map[abuseHistoryKey]abuseWindowHistory,
+	event normalizedAbuseEvent,
+) bool {
+	value, exists := aggregates[event.key]
+	if !exists && len(aggregates) >= abuseAggregateKeyLimit {
+		return false
+	}
+	if value.count < abuseAggregateCountMax {
+		value.count++
+	}
+	if value.firstSeenAt == 0 || event.occurredAt < value.firstSeenAt {
+		value.firstSeenAt = event.occurredAt
+	}
+	if event.occurredAt > value.lastSeenAt {
+		value.lastSeenAt = event.occurredAt
+	}
+	if value.sampleTarget == "" {
+		value.sampleTarget = event.sampleTarget
+	}
+	historyKey := abuseHistoryKey{
+		uid:      event.key.uid,
+		category: event.key.category,
+	}
+	window, historyExists := history[historyKey]
+	if !historyExists && len(history) >= abuseWindowHistoryLimit {
+		pruneOldestAbuseWindow(history)
+	}
+	includeInWindow := true
+	switch {
+	case window.lastWindowUnix == 0:
+		window.consecutive = 1
+		window.lastWindowUnix = event.windowUnix
+	case event.windowUnix > window.lastWindowUnix:
+		if window.lastWindowUnix+60 == event.windowUnix {
+			if window.consecutive < abuseActiveWindowLimit {
+				window.consecutive++
+			}
+		} else {
+			window.consecutive = 1
+			window.targets = nil
+			window.prefixes = nil
+			window.ports = nil
+			window.eventCount = 0
+		}
+		window.lastWindowUnix = event.windowUnix
+	case event.windowUnix < window.lastWindowUnix:
+		consecutive := max(window.consecutive, 1)
+		earliestWindow := window.lastWindowUnix - int64(consecutive-1)*60
+		switch {
+		case event.windowUnix == earliestWindow-60:
+			if window.consecutive < abuseActiveWindowLimit {
+				window.consecutive++
+			}
+		case event.windowUnix < earliestWindow:
+			includeInWindow = false
+		}
+	}
+	if includeInWindow && event.hasTarget {
+		if window.targets == nil {
+			window.targets = make(map[uint64]struct{})
+		}
+		addBoundedHash(window.targets, event.targetHash, abuseUniqueTargetLimit)
+	}
+	if includeInWindow && event.hasPrefix {
+		if window.prefixes == nil {
+			window.prefixes = make(map[uint64]struct{})
+		}
+		addBoundedHash(window.prefixes, event.prefixHash, abuseUniquePrefixLimit)
+	}
+	if includeInWindow && event.hasPort {
+		if window.ports == nil {
+			window.ports = make(map[uint16]struct{})
+		}
+		if len(window.ports) < abuseUniquePortLimit {
+			window.ports[event.targetPort] = struct{}{}
+		}
+	}
+	if event.occurredAt > window.lastSeenAt {
+		window.lastSeenAt = event.occurredAt
+	}
+	if includeInWindow && window.eventCount < abuseAggregateCountMax {
+		window.eventCount++
+	}
+	history[historyKey] = window
+	value.targets = window.targets
+	value.prefixes = window.prefixes
+	value.ports = window.ports
+	value.activeWindowCount = window.consecutive
+	value.windowEventCount = window.eventCount
+	aggregates[event.key] = value
+	return true
+}
+
+func pruneOldestAbuseWindow(history map[abuseHistoryKey]abuseWindowHistory) {
+	var (
+		oldestKey abuseHistoryKey
+		oldestAt  int64
+		found     bool
+	)
+	for key, value := range history {
+		if !found || value.lastSeenAt < oldestAt {
+			oldestKey = key
+			oldestAt = value.lastSeenAt
+			found = true
+		}
+	}
+	if found {
+		delete(history, oldestKey)
+	}
+}
+
+func addBoundedHash(values map[uint64]struct{}, value uint64, limit int) {
+	if len(values) >= limit {
+		return
+	}
+	values[value] = struct{}{}
+}
+
+func normalizeAbuseTarget(target string) (
+	targetHash uint64,
+	prefixHash uint64,
+	port uint16,
+	hasTarget bool,
+	hasPrefix bool,
+	hasPort bool,
+) {
+	target = strings.TrimSpace(strings.ToLower(target))
+	if target == "" {
+		return
+	}
+	if index := strings.IndexByte(target, ':'); index >= 0 {
+		network := target[:index]
+		if network == "tcp" || network == "udp" {
+			target = target[index+1:]
+		}
+	}
+	host, portValue, err := net.SplitHostPort(target)
+	if err != nil {
+		lastColon := strings.LastIndexByte(target, ':')
+		if lastColon > 0 {
+			host = strings.Trim(target[:lastColon], "[]")
+			portValue = target[lastColon+1:]
+		} else {
+			host = strings.Trim(target, "[]")
+		}
+	}
+	host = strings.TrimSpace(strings.ToLower(host))
+	if host == "" {
+		return
+	}
+	targetHash = hashAbuseDimension("target:" + host)
+	hasTarget = true
+	if ip := net.ParseIP(host); ip != nil {
+		if ipv4 := ip.To4(); ipv4 != nil {
+			prefixHash = hashAbuseDimension(
+				"prefix:" + net.IPv4(ipv4[0], ipv4[1], ipv4[2], 0).String() + "/24",
+			)
+		} else {
+			masked := ip.Mask(net.CIDRMask(64, 128))
+			prefixHash = hashAbuseDimension("prefix:" + masked.String() + "/64")
+		}
+	} else {
+		prefixHash = hashAbuseDimension("domain:" + host)
+	}
+	hasPrefix = true
+	parsedPort, err := strconv.ParseUint(portValue, 10, 16)
+	if err == nil && parsedPort > 0 {
+		port = uint16(parsedPort)
+		hasPort = true
+	}
+	return
+}
+
+func hashAbuseDimension(value string) uint64 {
+	hasher := fnv.New64a()
+	_, _ = hasher.Write([]byte(value))
+	return hasher.Sum64()
 }
 
 func validAbuseCategory(category string) bool {

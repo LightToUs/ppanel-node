@@ -13,7 +13,10 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-const abuseLogInterval = 15 * time.Minute
+const (
+	abuseLogInterval    = 15 * time.Minute
+	abuseReportInterval = 10 * time.Second
+)
 
 func (c *Controller) startTasks(node *panel.NodeInfo) {
 	// fetch user list task
@@ -32,7 +35,7 @@ func (c *Controller) startTasks(node *panel.NodeInfo) {
 	}
 	c.abuseReportPeriodic = &task.Task{
 		Name:     "reportAbuseAggregates",
-		Interval: time.Minute,
+		Interval: abuseReportInterval,
 		Execute:  c.reportAbuseAggregatesTask,
 		ReloadCh: c.server.ReloadCh,
 	}

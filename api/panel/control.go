@@ -33,6 +33,16 @@ type ControlRequest struct {
 	SubscriptionIDs []int64 `json:"subscription_ids,omitempty"`
 }
 
+type ControlAcknowledgement struct {
+	Type            string `json:"type"`
+	EventID         string `json:"event_id"`
+	UserSubscribeID int64  `json:"user_subscribe_id"`
+	AuthRevision    int64  `json:"auth_revision"`
+	Status          string `json:"status"`
+	Error           string `json:"error,omitempty"`
+	AppliedAt       int64  `json:"applied_at"`
+}
+
 func (c *ClientV1) DialControl(ctx context.Context) (*websocket.Conn, error) {
 	if c == nil {
 		return nil, fmt.Errorf("node client is not configured")

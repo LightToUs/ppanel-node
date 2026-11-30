@@ -8,22 +8,45 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
+type controlApplyOutcome string
+
+const (
+	controlApplied        controlApplyOutcome = "applied"
+	controlAlreadyApplied controlApplyOutcome = "already_applied"
+	controlSuperseded     controlApplyOutcome = "superseded"
+	controlNotApplicable  controlApplyOutcome = "not_applicable"
+)
+
 func (c *Controller) applyControlMessage(
 	ctx context.Context,
 	message panel.ControlMessage,
 ) error {
+	_, err := c.applyControlMessageWithOutcome(ctx, message)
+	return err
+}
+
+func (c *Controller) applyControlMessageWithOutcome(
+	ctx context.Context,
+	message panel.ControlMessage,
+) (controlApplyOutcome, error) {
 	if c == nil || !c.started {
-		return nil
+		return controlNotApplicable, nil
 	}
 	if message.DesiredState == "authorized" {
 		c.userMutationMu.Lock()
 		if !c.isSubscriptionTrackedLocked(message.UserSubscribeID) {
 			c.userMutationMu.Unlock()
-			return nil
+			return controlNotApplicable, nil
 		}
-		if c.controlRevisions[message.UserSubscribeID] >= message.AuthRevision {
+		currentRevision := c.controlRevisions[message.UserSubscribeID]
+		if currentRevision >= message.AuthRevision {
+			currentState := c.controlStates[message.UserSubscribeID]
 			c.userMutationMu.Unlock()
-			return nil
+			if currentRevision == message.AuthRevision &&
+				currentState == message.DesiredState {
+				return controlAlreadyApplied, nil
+			}
+			return controlSuperseded, nil
 		}
 		previousRevision, hadRevision := c.controlRevisions[message.UserSubscribeID]
 		previousState, hadState := c.controlStates[message.UserSubscribeID]
@@ -48,40 +71,48 @@ func (c *Controller) applyControlMessage(
 			}
 			c.apiClient.ResetUserETag()
 			c.userMutationMu.Unlock()
-			return err
+			return controlApplied, err
 		}
 		c.userMutationMu.Lock()
 		err := c.persistControlStateLocked()
 		c.userMutationMu.Unlock()
-		return err
+		return controlApplied, err
 	}
 	if message.DesiredState != "revoked" {
-		return fmt.Errorf("unsupported authorization state %q", message.DesiredState)
+		return controlNotApplicable, fmt.Errorf(
+			"unsupported authorization state %q",
+			message.DesiredState,
+		)
 	}
 
 	c.userMutationMu.Lock()
 	defer c.userMutationMu.Unlock()
-	if c.controlRevisions[message.UserSubscribeID] >= message.AuthRevision {
-		return nil
+	currentRevision := c.controlRevisions[message.UserSubscribeID]
+	if currentRevision >= message.AuthRevision {
+		if currentRevision == message.AuthRevision &&
+			c.controlStates[message.UserSubscribeID] == message.DesiredState {
+			return controlAlreadyApplied, nil
+		}
+		return controlSuperseded, nil
 	}
 
 	if !c.needsRevocationLocked(message.UserSubscribeID) {
 		if _, tracked := c.controlStates[message.UserSubscribeID]; tracked {
 			c.controlRevisions[message.UserSubscribeID] = message.AuthRevision
 			c.controlStates[message.UserSubscribeID] = message.DesiredState
-			return c.persistControlStateLocked()
+			return controlApplied, c.persistControlStateLocked()
 		}
-		return nil
+		return controlNotApplicable, nil
 	}
 	if err := c.applyRevocationsLocked(map[int64]struct{}{
 		message.UserSubscribeID: {},
 	}); err != nil {
-		return err
+		return controlApplied, err
 	}
 	c.controlRevisions[message.UserSubscribeID] = message.AuthRevision
 	c.controlStates[message.UserSubscribeID] = message.DesiredState
 	c.apiClient.ResetUserETag()
-	return c.persistControlStateLocked()
+	return controlApplied, c.persistControlStateLocked()
 }
 
 func (c *Controller) needsRevocation(subscriptionID int64) bool {
